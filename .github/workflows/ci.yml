@@ -202,8 +202,8 @@ jobs:
           path: ${{ env.CLI_CHECK_OUT }}
           retention-days: 7
 
-  # Non-blocking: every harness on a Postgres whose timezone is not UTC, which
-  # pins world-postgres's created_at skew (a known issue, src/known.ts).
+  # Non-blocking: every harness on a Postgres whose timezone is not UTC,
+  # checking that event timestamps stay consistent across timezones.
   cli-check-optional:
     runs-on: ubuntu-latest
     timeout-minutes: 25

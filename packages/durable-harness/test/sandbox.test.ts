@@ -347,7 +347,8 @@ describe('sandboxEnv(): pi-durable CodingTools on the session sandbox (the stand
 
   it('a crash mid-command: what the command did stays on the Drive, the recovered call is interrupted and never runs again, and the next VM has the files', async () => {
     const { api, acquire } = stand();
-    const app = piApp([calls(toolCall('bash', { command: 'echo $$ > shell.pid; echo one >> a.txt; sleep 30; echo two >> a.txt' }, 'b1')), done('Crashed.')], [CodingTools], sandboxEnvBuilder(acquire));
+    // Killing sleep must not let the shell run the next command during teardown.
+    const app = piApp([calls(toolCall('bash', { command: 'echo $$ > shell.pid; echo one >> a.txt; sleep 30 && echo two >> a.txt' }, 'b1')), done('Crashed.')], [CodingTools], sandboxEnvBuilder(acquire));
     const storage = await openWorldStorage();
     const sessionId = storage.sessionId;
     const harness = await app.open(storage);
