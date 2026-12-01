@@ -115,6 +115,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+      # The real pinned Claude CLI checks both tools before it accepts a turn.
+      - name: Claude Code sandbox tools
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap socat
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v5
         with:
