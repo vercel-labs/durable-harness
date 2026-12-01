@@ -61,6 +61,17 @@ export function relayBundle(): Promise<RelayBundle> {
   return (bundlePromise ??= buildRelayBundle());
 }
 
+/** A stand-in for tests of the unsandboxed tier, regardless of the host's bubblewrap installation. */
+export function withoutBubblewrap(machine: SessionMachine): SessionMachine {
+  return brandForTests({
+    ...machine,
+    async spawn(options) {
+      if (options.command === 'bwrap') throw new Error('stand-in VM: bubblewrap is unavailable');
+      return machine.spawn(options);
+    },
+  });
+}
+
 /**
  * A port nothing listens on right now. Another test file can take it before
  * the relay binds it (the relay binds `::`, this checks `127.0.0.1`), so
