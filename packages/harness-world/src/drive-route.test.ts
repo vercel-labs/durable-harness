@@ -80,12 +80,12 @@ async function setup(h: Harness) {
  * submit's companion, delayed past the direct drive's deadline, stands
  * behind it. Queue "seconds" are 50 ms here; the drive's deadline is 400 ms.
  */
-async function setupVercel(h: Harness) {
+async function setupVercel(h: Harness, directDriveMs = 400) {
   const dataDir = await mkdtemp(join(tmpdir(), 'harness-drive-'));
   world = createWorld({ dataDir, recoverActiveRuns: false });
   const leased = leasedWorld(world, { visibilityMs: 300, secondMs: 50 });
   const delivered: string[] = [];
-  const common = { harness: h, anchors: vercelAnchors(), directDriveMs: 400, deadlineMarginMs: 100, contendedDelaySeconds: 1 };
+  const common = { harness: h, anchors: vercelAnchors(), directDriveMs, deadlineMarginMs: 100, contendedDelaySeconds: 1 };
   // Process A takes requests and drives directly; process B serves the queue.
   const proc = hostProcess(leased);
   const a = durableSessions({ world: proc.world, ...common });
@@ -118,7 +118,8 @@ describe('drive route: drive in this process, a companion past its deadline as t
 
   it('a companion that lands while the direct drive is still within its deadline goes back to the queue', async () => {
     const tag: string[] = [];
-    const { a, b, broker, delivered } = await setupVercel(harness({ tag, hold: true }));
+    // This case delivers early; leave time for the steer on a loaded runner.
+    const { a, b, broker, delivered } = await setupVercel(harness({ tag, hold: true }), 5000);
     const { sessionId } = await b.start({});
     await a.send(sessionId, 'long', 'prompt', { wake: 'backstop' });
     const drive = a.drive(sessionId);

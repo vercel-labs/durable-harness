@@ -25,6 +25,7 @@ import { type DurableSessions, durableSessions, QUEUE_PREFIX, readDoc, type Sess
 import { journalRecords, type SessionMachine, SPEND_STREAM, transcriptOf } from 'harness-world-process';
 import { FILES_LOST_NOTE, readDriveManifest, SANDBOX_DOC, sessionName } from 'harness-world-sandbox';
 import type { FakeSandboxApi } from 'harness-world-sandbox/testing/fake-api';
+import { withoutBubblewrap } from 'harness-world-sandbox/testing/local-machine';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { findClaudeExecutable } from '../src/binary.ts';
 import { durableEnv, PROJECT_DIR_NAME } from '../src/env.ts';
@@ -112,21 +113,20 @@ async function invocation(
     world,
     harness: claudeCodeHarness({
       builtins: opts.builtins ?? true,
-      sandbox: opts.onAttach
-        ? {
-            ...sandbox,
-            attach: async (ctx, request) => {
-              const machine = await sandbox.attach(ctx, request);
-              opts.onAttach!(machine);
-              return machine;
-            },
-          }
-        : sandbox,
+      sandbox: {
+        ...sandbox,
+        attach: async (ctx, request) => {
+          const machine = withoutBubblewrap(await sandbox.attach(ctx, request));
+          opts.onAttach?.(machine);
+          return machine;
+        },
+      },
       executable: opts.executable ?? executable!,
       model: opts.model ?? MODEL,
       gatewayUrl: model.url,
       credential: async () => 'fake-gateway-credential',
-      // The stand-in VM is this machine: no bubblewrap on macOS.
+      // Exercise the unsandboxed stand-in tier on every host; a bubblewrap
+      // installation must not change how these recovery tests run.
       unsandboxedCommands: true,
       log,
     }),

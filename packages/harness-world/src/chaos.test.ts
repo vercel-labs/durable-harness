@@ -217,11 +217,14 @@ describe('chaos', () => {
     const logs: string[] = [];
     let release!: () => void;
     const tool = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const started = new Promise<void>((r) => (entered = r));
     const harness: Harness = {
       name: 'slow',
       async drive(ctx) {
         for (const s of ctx.pending()) {
           await ctx.effect(`tool:${s.id}`, { name: 'tool.slow', replay: 'never', input: s.text, placed: [s.id] }, async () => {
+            entered();
             await tool;
             return 'done';
           });
@@ -238,7 +241,7 @@ describe('chaos', () => {
     // Deliver the companion early (a queue may), while the drive runs.
     const companion = world.broker.sent().find((m) => (m.payload as { input?: { companion?: boolean } }).input?.companion)!;
     companion.availableAt = 0;
-    while (!(await s.inspect(sessionId)).effectOrder.some((e) => e.name === 'tool.slow')) await new Promise((r) => setTimeout(r, 20));
+    await started;
     await world.broker.deliver(companion.messageId)!.done;
     expect(logs).toContain('defer: a direct drive is within its deadline');
     // It sent itself again, past the deadline.

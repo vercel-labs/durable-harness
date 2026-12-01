@@ -80,7 +80,7 @@ describe('Codex: restart on a new sandbox (§11.4)', () => {
   it('R1/R2, a driver process SIGKILLed mid-command: another process recovers the session on a new VM over the same Drive, the call interrupted, never rerun', async () => {
     const r = await newRig();
     const dataDir = await tmp('hwc-rs-');
-    const a = driver(dataDir, r, 'shell echo started >> runs.txt; sleep 3; echo done >> out.txt');
+    const a = driver(dataDir, r, 'shell echo started >> runs.txt; sleep 3 && echo done >> out.txt');
     const sessionId = await a.wait((m) => m.sessionId as string | undefined);
     const drive = await a.wait((m) => m.drive as { name: string; driveId: string; region: string; maxSize: number; dir: string } | undefined);
     await until(async () => (existsSync(join(drive.dir, 'runs.txt')) ? true : undefined));
@@ -126,7 +126,7 @@ describe('Codex: restart on a new sandbox (§11.4)', () => {
   it('R2, the VM itself killed mid-command: the drive re-attaches to a new VM in the same invocation, the call interrupted, never rerun', async () => {
     const r = await newRig();
     const a = await session(await tmp('hwc-rs-'), r, { builtins: true });
-    const { sessionId } = await a.sessions.start({ prompt: 'shell echo started >> runs.txt; sleep 3; echo done >> out.txt' });
+    const { sessionId } = await a.sessions.start({ prompt: 'shell echo started >> runs.txt; sleep 3 && echo done >> out.txt' });
     await until(async () => (r.api.drives.has(nameOf(sessionId)) && existsSync(join(driveOf(r, sessionId), 'runs.txt')) ? true : undefined));
     const vmA = vmOf(r, sessionId)!.sessionId;
     await tearDown(r, sessionId);

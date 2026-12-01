@@ -77,6 +77,7 @@ import { type FakeModel, fakeModel } from 'harness-world-process/reference/fake-
 import { kernelSandbox, sandboxSession } from 'harness-world-sandbox';
 import { sessionName } from 'harness-world-sandbox/names';
 import { FakeSandboxApi } from 'harness-world-sandbox/testing/fake-api';
+import { withoutBubblewrap } from 'harness-world-sandbox/testing/local-machine';
 import { createFxAgent } from 'libfx';
 import { world as fxWorld } from 'libfx/durable-world';
 import { sandboxEnvBuilder } from 'pi-world/sandbox';
@@ -864,7 +865,7 @@ const claudeExecutable = findClaudeExecutable();
  * on the platform's session factory, Claude Code's own tools on, the model a
  * scripted Anthropic API behind the drive's gateway handler. On the
  * stand-in the CLI is the pinned host build, and its commands run without
- * Claude's own sandbox (no bubblewrap on macOS), as in the package's own
+ * Claude's own sandbox on every host, as in the package's own
  * sandbox tests; live, the image's build under it. The credential is the
  * default (the env's key, added in the Function) on the stand-in, and a
  * placeholder live (the scripted model needs none).
@@ -895,11 +896,13 @@ async function claudeRig(platform: Platform): Promise<Rig> {
     },
   });
   let app: AppTools | undefined;
+  const acquire = platform.acquire();
+  const sandbox = kernelSandbox(platform.live ? acquire : async (request) => withoutBubblewrap(await acquire(request)));
   const { sessions, drained } = await served(
     world,
     claudeCodeHarness({
       builtins: true,
-      sandbox: { ...kernelSandbox(platform.acquire()), network: 'allow-all', budget: platform.live ? { turnUsd: 0.5, sessionUsd: 2 } : { turnUsd: Infinity, sessionUsd: Infinity }, commandTimeoutMs: 120_000 },
+      sandbox: { ...sandbox, network: 'allow-all', budget: platform.live ? { turnUsd: 0.5, sessionUsd: 2 } : { turnUsd: Infinity, sessionUsd: Infinity }, commandTimeoutMs: 120_000 },
       ...(platform.live ? { credential: async () => 'fake-gateway-credential' } : { executable: claudeExecutable!, unsandboxedCommands: true }),
       model: 'claude-haiku-4-5',
       gatewayUrl: model.url,
