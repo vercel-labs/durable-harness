@@ -125,7 +125,7 @@ jobs:
       # pnpm and Vitest each run work in parallel. Bound both so several
       # filesystem-backed suites and their CLI children cannot saturate the
       # runner together; verbose output identifies any test that still stalls.
-      - run: pnpm -r --workspace-concurrency=2 test --maxWorkers=2 --reporter=verbose
+      - run: pnpm -r --workspace-concurrency=2 test --maxWorkers=2 --reporter=verbose --bail=1
 
   # Every harness, driven with a scripted model on world-local, then inspected
   # with the stock Workflow CLI (packages/cli-check).
