@@ -127,7 +127,10 @@ under the key the companion would have had (`harness-world`'s `hold.ts`):
   calls next waits for that delivery instead of driving. It is an ordinary
   delivery to the kernel, so one drive per session per process still holds:
   a held wake that lands while the session drives here acks, and the drive
-  under way runs once more.
+  under way runs once more. If a run-ahead submission has a separate
+  pipeline, the folded delivery keeps its held message until that
+  submission is durable and a follow-up wake is enqueued. A failed
+  follow-up leaves the held message available for redelivery.
 - **Not held** (`not_held`, any reason, or no `experimental_hold`). Nothing runs here: the queue delivers the wake to
   the flow route, one hop, as `drive: 'queue'` does. A run-ahead submission
   sends one more wake once it is durable, so a delivery that came first and
@@ -135,6 +138,9 @@ under the key the companion would have had (`harness-world`'s `hold.ts`):
   queue has send-and-hold off) sends the process back to the deadline path
   for a few minutes before it asks again, so a World that declares the
   capability ahead of its queue costs one hop, not one per turn.
+- **Send failure.** A failed held send falls back to a plain wake under the
+  same idempotency key. Without `waitUntil`, a regular submit rejects if
+  that fallback enqueue also fails.
 - **No capability** (world-local, world-postgres, the browser), no consumer
   group known, or `HARNESS_QUEUE_HOLD=0`: the deadline anchor and its delayed companion,
   unchanged.

@@ -272,7 +272,7 @@ export function durableSessions(
    * (`sendHeld`): the log its submit just wrote, and that it runs in the
    * sender rather than the queue's consumer (`DeliverMeta.held`).
    */
-  const consumeWith = async (message: unknown, meta: { attempt: number; queueName: string; messageId: string }, extra: Pick<DeliverMeta, 'log' | 'held'> = {}): Promise<unknown> => {
+  const consumeWith = async (message: unknown, meta: { attempt: number; queueName: string; messageId: string }, extra: Pick<DeliverMeta, 'log' | 'held' | 'onFold'> = {}): Promise<unknown> => {
     const routed = options.route?.(message, meta);
     if (routed) {
       const result = await routed;
@@ -304,6 +304,7 @@ export function durableSessions(
       ...(input?.companion && typeof input.guards === 'string' ? { guards: input.guards } : {}),
       ...(extra.held ? { held: true } : {}),
       ...(extra.log ? { log: extra.log } : {}),
+      ...(extra.onFold ? { onFold: extra.onFold } : {}),
     });
   };
   const consume: DurableSessions['consume'] = (message, meta) => consumeWith(message, meta);
@@ -332,7 +333,7 @@ export function durableSessions(
    * runs here. `sent` resolves once the queue answered (and a held drive
    * started), `done` once that drive is over.
    */
-  const sendHeld = (sessionId: string, key: string, log: SessionLog): { sent: Promise<boolean>; done: Promise<void> } => {
+  const sendHeld = (sessionId: string, key: string, log: SessionLog, onFold?: () => Promise<void>): { sent: Promise<boolean>; done: Promise<void> } => {
     let started!: (held: boolean) => void;
     const sent = new Promise<boolean>((resolve) => (started = resolve));
     const done = (async () => {
@@ -362,7 +363,7 @@ export function durableSessions(
       let first = true;
       const drive = held.consume((message, meta) => {
         // The submit's log on the first run only: a retry in place reads afresh.
-        const extra: Pick<DeliverMeta, 'log' | 'held'> = { held: true, ...(first ? { log } : {}) };
+        const extra: Pick<DeliverMeta, 'log' | 'held' | 'onFold'> = { held: true, ...(first ? { log } : {}), ...(onFold ? { onFold } : {}) };
         first = false;
         return consumeWith(message, meta, extra);
       });
@@ -579,7 +580,14 @@ export function durableSessions(
       // starts from this log, so it places the submission from the pipeline.
       let armed: Promise<unknown>;
       if (held) {
-        const hold = sendHeld(sessionId, `${sessionId}:${cid}`, log);
+        // A folded delivery does not use this pipeline. Keep its held
+        // message unacked until the submission and a replacement wake are
+        // durable, even if the active drive's rerun has already finished.
+        const onFold = async () => {
+          await durable;
+          await wake(world, sessionId, `${sessionId}:${cid}:durable`);
+        };
+        const hold = sendHeld(sessionId, `${sessionId}:${cid}`, log, onFold);
         // Not held, the queue's delivery may come before the submission is
         // durable, find nothing to do and ack: one more wake once it is.
         const landed = hold.sent.then((wasHeld) => (wasHeld ? undefined : durable.then(() => wake(world, sessionId, `${sessionId}:${cid}:durable`), () => {})));
@@ -686,7 +694,7 @@ export function durableSessions(
     // unique per run only: the wake key must name the run.
     let woken: Promise<void>;
     /** Held: once the queue answered (the drive itself is `woken`, not awaited by `send`). */
-    let answered: Promise<unknown> | undefined;
+    let answered: Promise<boolean> | undefined;
     if (held) {
       // The wake itself, undelayed and held, under the key the companion
       // would have had; its drive here starts from the log this submit wrote.
@@ -715,7 +723,8 @@ export function durableSessions(
       if (sendOptions.wake !== 'backstop') await woken;
     } else if (answered) {
       // Not the held drive: that is the turn (the `drive()` after this waits for it).
-      await Promise.all([answered, rest]);
+      // A refused or failed hold must finish its fallback enqueue instead.
+      await Promise.all([answered.then((wasHeld) => (wasHeld ? undefined : woken)), rest]);
     } else {
       await Promise.all([woken, rest]);
     }

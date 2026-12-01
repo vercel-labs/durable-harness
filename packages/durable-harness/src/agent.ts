@@ -145,7 +145,7 @@ export function waitUntil(work: Promise<unknown>): void {
   ctx?.waitUntil?.(settled);
 }
 
-const AGENT_KEYS = ['world', 'durability', 'traceAudience', 'log', 'chaos', 'marks', 'directDriveMs', 'maxInvocationMs', 'deadlineMarginMs', 'writeStallMs', 'hints', 'anchors', 'crash'] as const;
+const AGENT_KEYS = ['world', 'durability', 'traceAudience', 'queueHoldConsumerGroup', 'log', 'chaos', 'marks', 'directDriveMs', 'maxInvocationMs', 'deadlineMarginMs', 'writeStallMs', 'hints', 'anchors', 'crash'] as const;
 
 /** A factory's options, split into the agent's and the harness's (everything else, passed through untouched). */
 export function splitOptions<T extends AgentOptions>(options: T): [AgentOptions, Omit<T, (typeof AGENT_KEYS)[number]>] {

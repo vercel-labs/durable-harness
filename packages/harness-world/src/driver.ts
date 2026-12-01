@@ -334,6 +334,8 @@ export interface DeliverMeta {
    * instead of listing the log again; it is refreshed incrementally later.
    */
   log?: SessionLog;
+  /** Before a folded delivery acks without using its log: finish its submission's durability handoff. */
+  onFold?: () => Promise<void>;
 }
 
 /**
@@ -369,6 +371,7 @@ export async function deliver(
     const current = activeDrive(world, runId);
     if (!granted && (!current || current.key === key)) {
       say('skip: this session is driving in this process; it drives once more', { runId });
+      await meta.onFold?.();
       return undefined;
     }
     // Another driver of this process (other lanes: a tab handing off to a
@@ -386,6 +389,7 @@ export async function deliver(
       if (claim) break;
       if (!granted) {
         say('skip: this session is driving in this process; it drives once more', { runId });
+        await meta.onFold?.();
         return undefined;
       }
     }

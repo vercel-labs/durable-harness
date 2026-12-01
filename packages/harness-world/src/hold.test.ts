@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createWorld, type LocalWorld } from '@workflow/world-local';
-import type { World } from '@workflow/world';
+import type { CreateEventRequest, World } from '@workflow/world';
 import { afterEach, describe, expect, it } from 'vitest';
 import { durableSessions, vercelAnchors, worldHolds } from './index.ts';
 import { type BrokerMessage, hostProcess, type LeasedWorldOptions, leasedWorld } from './testing/index.ts';
@@ -83,7 +83,7 @@ function replaying(tag: string[], gate?: { wait?: Promise<void> }): Harness {
 }
 
 /** Every `world.queue()` call's options, as the sender passed them. */
-function spyQueue<W extends World>(world: W): { world: W; opts: Array<Record<string, unknown> | undefined> } {
+function spyQueue<W extends World>(world: W, beforeSend?: () => void): { world: W; opts: Array<Record<string, unknown> | undefined> } {
   const opts: Array<Record<string, unknown> | undefined> = [];
   const spied = new Proxy(world, {
     get(t, key) {
@@ -91,6 +91,7 @@ function spyQueue<W extends World>(world: W): { world: W; opts: Array<Record<str
       if (key === 'queue') {
         return (name: string, payload: unknown, o?: Record<string, unknown>) => {
           opts.push(o);
+          beforeSend?.();
           return (value as World['queue']).call(t, name as never, payload as never, o as never);
         };
       }
@@ -100,12 +101,12 @@ function spyQueue<W extends World>(world: W): { world: W; opts: Array<Record<str
   return { world: spied, opts };
 }
 
-async function setup(opts: { hold?: LeasedWorldOptions['hold']; harness?: Harness; flowHarness?: Harness; runAhead?: boolean; group?: string | null } = {}) {
+async function setup(opts: { hold?: LeasedWorldOptions['hold']; harness?: Harness; flowHarness?: Harness; runAhead?: boolean; group?: string | null; beforeSend?: () => void } = {}) {
   const base = createWorld({ dataDir: await mkdtemp(join(tmpdir(), 'hw-hold-')), recoverActiveRuns: false });
   worlds.push(base);
   const leased = leasedWorld(base, { visibilityMs: 300, secondMs: 50, ...(opts.hold ? { hold: opts.hold } : {}) });
   const proc = hostProcess(leased);
-  const spy = spyQueue(proc.world);
+  const spy = spyQueue(proc.world, opts.beforeSend);
   const tag: string[] = [];
   const common = { anchors: vercelAnchors(), directDriveMs: 400, deadlineMarginMs: 100, contendedDelaySeconds: 1, marks: false, ...(opts.runAhead ? { runAhead: true } : {}) };
   const aLog: string[] = [];
@@ -194,6 +195,88 @@ describe('send-and-hold: the wake is held and driven here', () => {
     await first;
     expect(tag).toEqual(['ran:one', 'ran:two']);
     expect((await models(b, sessionId)).map((m) => m.status)).toEqual(['completed', 'completed']);
+  });
+
+  it.each([false, true])('a held run-ahead wake folded into an active drive retains recovery until its follow-up enqueue (failure: %s)', async (failFollowup) => {
+    let sends = 0;
+    const { a, b, base, broker, sessionId, tag, aLog } = await setup({ hold: 'held', runAhead: true, beforeSend: () => {
+      if (++sends === 3 && failFollowup) throw new Error('follow-up queue unavailable');
+    } });
+    const latch = () => {
+      let open!: () => void;
+      let opened = false;
+      const wait = new Promise<void>((resolve) => (open = () => { opened = true; resolve(); }));
+      return { wait, open, get opened() { return opened; } };
+    };
+    const activeWrite = latch();
+    const releaseActive = latch();
+    const submitted = latch();
+    const releaseSubmit = latch();
+    const create = base.events.create.bind(base.events);
+    let firstStep = true;
+    let submissions = 0;
+    const writes: string[] = [];
+    base.events.create = (async (runId: string, req: CreateEventRequest, params?: unknown) => {
+      writes.push(req.eventType);
+      if (req.eventType === 'step_started' && firstStep) {
+        firstStep = false;
+        activeWrite.open();
+        await releaseActive.wait;
+      }
+      if (req.eventType === 'hook_received' && ++submissions === 2) {
+        submitted.open();
+        await releaseSubmit.wait;
+      }
+      return create(runId, req, params as never);
+    }) as typeof base.events.create;
+    const background: Promise<unknown>[] = [];
+    try {
+      await a.send(sessionId, 'one', 'prompt', { wake: 'backstop', waitUntil: (work) => background.push(work) });
+      const first = a.drive(sessionId);
+      await until(() => (activeWrite.opened ? true : undefined)).catch(() => { throw new Error(`active write was not reached: ${writes.join(', ')}`); });
+      const secondId = await a.send(sessionId, 'two', 'prompt', { wake: 'backstop', waitUntil: (work) => background.push(work) });
+      await until(() => (submitted.opened ? true : undefined)).catch(() => { throw new Error(`second submission was not reached: ${writes.join(', ')}`); });
+      await until(() => (aLog.some((message) => message.startsWith('skip: this session is driving')) ? true : undefined));
+      releaseActive.open();
+      await first;
+      expect(tag).toEqual(['ran:one']);
+      expect(broker.holds()[1]?.delivery?.state).toBe('running');
+      releaseSubmit.open();
+      await Promise.all(background);
+      expect(broker.sent().some((message) => message.idempotencyKey === `${sessionId}:${secondId}:durable`)).toBe(!failFollowup);
+      expect(broker.holds()[1]?.delivery?.state).toBe(failFollowup ? 'failed' : 'acked');
+      await broker.drain({ timeoutMs: 2000 });
+      expect(tag).toEqual(['ran:one', 'ran:two']);
+      expect((await b.inspect(sessionId)).placed.has(secondId)).toBe(true);
+    } finally {
+      releaseActive.open();
+      releaseSubmit.open();
+      await Promise.allSettled(background);
+    }
+  });
+
+  it('rejects a regular submission when both the held send and fallback wake fail', async () => {
+    const unavailable = new Error('queue unavailable');
+    const { a, sessionId, queueOpts } = await setup({ hold: 'held', beforeSend: () => { throw unavailable; } });
+    await expect(a.send(sessionId, 'hi', 'prompt', { wake: 'backstop' })).rejects.toThrow(unavailable);
+    expect(queueOpts).toHaveLength(2);
+    expect(queueOpts[0]).toHaveProperty('experimental_hold');
+    expect(queueOpts[1]).not.toHaveProperty('experimental_hold');
+  });
+
+  it('a failed held send uses one plain fallback wake under the same key', async () => {
+    let sends = 0;
+    const { a, broker, sessionId, tag, queueOpts } = await setup({ hold: 'held', beforeSend: () => {
+      if (++sends === 1) throw new Error('held send unavailable');
+    } });
+    await a.send(sessionId, 'hi', 'prompt', { wake: 'backstop' });
+    await a.drive(sessionId);
+    expect(tag).toEqual([]);
+    expect(queueOpts).toHaveLength(2);
+    expect(queueOpts[0]?.idempotencyKey).toBe(queueOpts[1]?.idempotencyKey);
+    expect(broker.sent()).toHaveLength(1);
+    await broker.drain({ timeoutMs: 2000 });
+    expect(tag).toEqual(['ran:hi']);
   });
 
   it('a held drive that dies is recovered when its lease lapses, by the queue redelivering the same message', async () => {
