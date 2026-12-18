@@ -42,23 +42,6 @@ export const WAKE_QUEUE = PI_WAKE_QUEUE as ValidQueueName;
 
 export const journalToken = (runId: string) => `pi:${runId}:journal`;
 
-/** A run id that is `wrun_` and a ULID; the capture is the ULID. */
-const RUN_ULID = /^wrun_([0-7][0-9A-HJKMNP-TV-Z]{25})$/;
-
-/**
- * The correlation id of a session's journal hook: `hook_` and the run's own
- * ULID, so a run's journal hook is always the same id.
- *
- * It has to be `hook_<ULID>`: world-vercel rejects any other correlation id
- * with a 400 (`validation-error`; its backend validates every correlation id
- * as `step_`, `hook_`, `wait_` or `attr_` followed by a ULID). Sessions
- * written before this (`hook_journal_<ULID>`, accepted by world-local,
- * world-postgres and world-browser) still read: readers find the journal hook
- * by its token (`journalToken`), never by its id. A run id that is not
- * `wrun_<ULID>` (other Worlds accept any string) gets a fresh ULID.
- */
-export const journalHookId = (runId: string) => `hook_${RUN_ULID.exec(runId)?.[1] ?? ulid()}`;
-
 /**
  * Another process committed to this session after this one last read it.
  * Nothing from the rejected commit is visible to anyone (see `WorldStorage`),
@@ -1015,11 +998,16 @@ async function createRun(world: World, runId: string, name?: string, traceAudien
     eventData: { deploymentId, workflowName: workflowNameFor(name ?? 'pi-harness'), executionContext: { ...EXECUTION_CONTEXT }, input: encode({ harness: 'pi-harness', ...(Object.keys(config).length ? { config } : {}) }) },
   } as never);
   await world.events.create(runId, { eventType: 'run_started' } as never, { eventCount: 1 } as never);
+  // Like the kernel's inbox hook, the journal needs a fresh `hook_<ULID>`.
+  // world-vercel requires that shape and reserves the run's ULID for its
+  // start hook. Readers find the journal by token, so sessions that used
+  // the run's ULID or the older `hook_journal_<ULID>` still open.
+  //
   // Not a webhook: Worlds treat a hook that does not say so as public, and
   // the journal's token is guessable from the session id.
   await world.events.create(
     runId,
-    { eventType: 'hook_created', correlationId: journalHookId(runId), eventData: { token: journalToken(runId), isWebhook: false } } as never,
+    { eventType: 'hook_created', correlationId: `hook_${ulid()}`, eventData: { token: journalToken(runId), isWebhook: false } } as never,
     { eventCount: 2 } as never
   );
 }

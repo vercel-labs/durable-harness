@@ -34,8 +34,10 @@ an `interrupted` error result. All Pi needs is a `Storage`.
 
 - **The session is a workflow run.** `worldStorage(world, sessionId)` opens
   the run (creating it, with a journal hook, when the World has never seen
-  the id). The journal hook's id is `hook_` and the run's ULID
-  (`journalHookId`); readers find it by its token, `pi:<run>:journal`.
+  the id). The journal hook's id is `hook_` and a fresh ULID.
+  world-vercel reserves `hook_<run ULID>` for the run's start hook. Sessions
+  that already use that ID still open because readers find the journal by
+  its token, `pi:<run>:journal`.
 - **Each Pi commit is one World event**: a `hook_received` on the journal
   hook carrying the commit's writes and Pi sequence as JSON text, wrapped as
   one string in the kernel's `devl` payload codec (`encodeJournalEntry`), so
@@ -170,11 +172,12 @@ an `interrupted` error result. All Pi needs is a `Storage`.
   budget sends a continuation; and on harness-world's leased test queue a
   wake that dies mid-tool is redelivered and finishes under its own message.
 - world-vercel's rules (`src/vercel-rules.test.ts`): a turn with a tool on
-  world-local wrapped to refuse what world-vercel 5.1.0 refuses (run ids that
+  world-local wrapped to refuse what world-vercel refuses (run ids that
   are not `wrun_<ULID>`, correlation ids that are not
-  `step|hook|wait|attr_<ULID>`, event payloads that are not bytes); and a
-  session written in the old format (`hook_journal_<ULID>`, JSON text
-  payloads) that opens, reads, continues with byte payloads on the same hook,
+  `step|hook|wait|attr_<ULID>`, event payloads that are not bytes, and
+  `hook_created` for the run's own ULID). A session that already uses that
+  hook ID continues on the same hook. A session in the old format (`hook_journal_<ULID>`, JSON text
+  payloads) opens, reads, continues with byte payloads on the same hook,
   and replays whole.
 
 ## Limits

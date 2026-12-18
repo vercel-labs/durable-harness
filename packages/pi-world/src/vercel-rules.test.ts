@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { workspaceTools } from './agent.ts';
 import { worldStorage } from './index.ts';
 import { JournalReader } from './reader.ts';
-import { decodeJournalPayload, encodeJournalEntry, journalHookId, journalToken } from './storage.ts';
+import { decodeJournalPayload, encodeJournalEntry, journalToken } from './storage.ts';
 
 const ctx = BACKGROUND_CONTEXT;
 const ULID = '[0-7][0-9A-HJKMNP-TV-Z]{25}';
@@ -38,9 +38,10 @@ function withCreate(world: World, create: World['events']['create']): World {
 }
 
 /**
- * world-local refusing what world-vercel 5.1.0 refuses: a run id that is not
+ * world-local refusing what world-vercel refuses: a run id that is not
  * `wrun_<ULID>`, a correlation id that is not `step|hook|wait|attr_<ULID>`
- * (the backend's 400), and an event payload that is not bytes (its client
+ * (the backend's 400), a `hook_created` for the run's own ULID (reserved
+ * for the start hook), and an event payload that is not bytes (its client
  * throws `eventData.payload ... must be a Uint8Array`).
  */
 function vercelRules(world: World, violations: string[]): World {
@@ -49,6 +50,7 @@ function vercelRules(world: World, violations: string[]): World {
     const problems: string[] = [];
     if (!RUN_ID.test(runId)) problems.push(`run id ${runId}`);
     if (data.correlationId !== undefined && !CORRELATION_ID.test(data.correlationId)) problems.push(`${data.eventType} correlationId ${data.correlationId}`);
+    if (data.eventType === 'hook_created' && data.correlationId === `hook_${runId.slice(5)}`) problems.push('400 start-hook-id-reserved');
     const field = getEventDataPayloadField(data.eventType);
     const value = field ? data.eventData?.[field] : undefined;
     if (value !== undefined && !(value instanceof Uint8Array)) problems.push(`${data.eventType} eventData.${field} is ${typeof value}`);
@@ -60,14 +62,13 @@ function vercelRules(world: World, violations: string[]): World {
   }) as never);
 }
 
-/** world-local written to the way pi-world wrote before 2026-10-07: `hook_journal_<ULID>`, JSON text payloads. */
-function oldFormat(world: World): World {
+function oldFormat(world: World, format: 'run-ulid' | 'legacy-json'): World {
   const create = world.events.create.bind(world.events);
   return withCreate(world, (async (runId: string, data: { eventType: string; correlationId?: string; eventData?: { token?: string; payload?: unknown } }, params?: unknown) => {
     let event = data;
     if (data.eventType === 'hook_created' && data.eventData?.token === journalToken(runId)) {
-      event = { ...data, correlationId: `hook_journal_${runId.slice(5)}` };
-    } else if (data.eventType === 'hook_received' && data.eventData?.token === journalToken(runId)) {
+      event = { ...data, correlationId: format === 'run-ulid' ? `hook_${runId.slice(5)}` : `hook_journal_${runId.slice(5)}` };
+    } else if (format === 'legacy-json' && data.eventType === 'hook_received' && data.eventData?.token === journalToken(runId)) {
       event = { ...data, eventData: { ...data.eventData, payload: decode(data.eventData.payload) } };
     }
     return create(runId as never, event as never, params as never);
@@ -99,23 +100,6 @@ function agent(world: World, answers: Parameters<ReturnType<typeof fauxProvider>
     },
   };
 }
-
-describe('journalHookId', () => {
-  it('is `hook_` and the run ULID, an id world-vercel accepts', () => {
-    const runId = 'wrun_01M4A12TY5Y4X81YB6ZFCQGKYR';
-    expect(journalHookId(runId)).toBe('hook_01M4A12TY5Y4X81YB6ZFCQGKYR');
-    expect(journalHookId(runId)).toMatch(CORRELATION_ID);
-    // The id the storage wrote before, which world-vercel refused.
-    expect(`hook_journal_${runId.slice(5)}`).not.toMatch(CORRELATION_ID);
-  });
-
-  it('is a fresh `hook_<ULID>` for a run id that is not `wrun_<ULID>`', () => {
-    for (const runId of ['wrun_test', 'session-1', 'wrun_01m4a12ty5y4x81yb6zfcqgkyr']) {
-      expect(journalHookId(runId)).toMatch(CORRELATION_ID);
-    }
-    expect(journalHookId('wrun_test')).not.toBe(journalHookId('wrun_test'));
-  });
-});
 
 describe('journal payloads', () => {
   it('are bytes in the kernel codec, and read back exactly, `__proto__` keys and lone surrogates too', () => {
@@ -151,7 +135,8 @@ describe('a session on world-vercel rules', () => {
 
     const log = await events(world, sessionId);
     const hook = log.find((e) => e.eventType === 'hook_created');
-    expect(hook?.correlationId).toBe(journalHookId(sessionId));
+    expect(hook?.correlationId).toMatch(CORRELATION_ID);
+    expect(hook?.correlationId).not.toBe(`hook_${sessionId.slice(5)}`);
     const commits = log.filter((e) => e.eventType === 'hook_received');
     expect(commits.length).toBeGreaterThan(3);
     expect(commits.every((e) => e.correlationId === hook?.correlationId && (e.eventData as { payload: unknown }).payload instanceof Uint8Array)).toBe(true);
@@ -165,12 +150,40 @@ describe('a session on world-vercel rules', () => {
     expect(snap.log.every((c) => c.valid)).toBe(true);
     expect(snap.entries.map((e) => e.kind)).toContain('pi.tool-result');
   });
+
+  it('continues a session whose journal already uses the run ULID without recreating the hook', async () => {
+    const local = await localWorld();
+    const old = oldFormat(local, 'run-ulid');
+    const id = await worldStorage.create(old);
+    const hookId = `hook_${id.slice(5)}`;
+    const first = await agent(old, [fauxAssistantMessage([fauxText('First answer.')])]).turn(id, 'first question', 'r1');
+    expect(first.status).toBe('done');
+    const before = await events(local, id);
+    expect(before.find((e) => e.eventType === 'hook_created')?.correlationId).toBe(hookId);
+
+    const world = vercelRules(local, []);
+    const second = await agent(world, [fauxAssistantMessage([fauxText('Second answer.')])]).turn(id, 'second question', 'r2');
+    expect(second.status).toBe('done');
+    expect(second.transcript).toContain('First answer.');
+    expect(second.transcript).toContain('Second answer.');
+    const after = await events(world, id);
+    expect(after.filter((e) => e.eventType === 'hook_created')).toHaveLength(1);
+    const writes = after.slice(before.length).filter((e) => e.eventType === 'hook_received');
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.every((e) => e.correlationId === hookId)).toBe(true);
+
+    const reader = new JournalReader(world, id);
+    await reader.refresh();
+    const snap = await reader.snapshot();
+    expect(snap.commits).toBe(after.filter((e) => e.eventType === 'hook_received').length);
+    expect(snap.log.every((c) => c.valid)).toBe(true);
+  });
 });
 
 describe('a session written before 2026-10-07', () => {
   it('(hook_journal_<ULID>, JSON text payloads) opens, reads and continues; new commits are bytes on the same hook', async () => {
     const local = await localWorld();
-    const old = oldFormat(local);
+    const old = oldFormat(local, 'legacy-json');
     const sessionId = await worldStorage.create(old);
     const first = await agent(old, [
       fauxAssistantMessage([fauxToolCall('write_file', { path: 'a.txt', content: 'hi' })], { stopReason: 'toolUse' }),
