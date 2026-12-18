@@ -1,4 +1,3 @@
-import type { Context } from '@earendil-works/chord';
 import { createContextKey } from '@earendil-works/chord/context';
 import {
   type ConversationId,
@@ -34,6 +33,8 @@ import { PiTracing } from './agent-runs.ts';
 import { SessionFiles } from './files.ts';
 import { type SandboxRecordValue, SessionSandbox } from './sandbox-record.ts';
 import type { DriveFence } from 'harness-world';
+
+type Context = Parameters<Storage['close']>[0];
 
 const ulid = monotonicFactory();
 
@@ -976,7 +977,7 @@ export class WorldStorage implements Storage {
   async conversation(id: ConversationId, context: Context) {
     return this.read().conversation(id, context);
   }
-  async scanConversations(query: ConversationQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanConversations(query: ConversationQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanConversations']> {
     return this.read().scanConversations(query, limit, cursor, context);
   }
   entry(id: EntryId, context: Context): ReturnType<Storage['entry']>;
@@ -988,19 +989,19 @@ export class WorldStorage implements Storage {
   async findLatestHeadMarker(conversationId: ConversationId, atOrBeforeEntryId: EntryId | undefined, context: Context) {
     return this.read().findLatestHeadMarker(conversationId, atOrBeforeEntryId, context);
   }
-  async scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanEntries']> {
     return this.read().scanEntries(query, limit, cursor, context);
   }
-  async task(id: TaskId, context: Context) {
+  async task(id: TaskId, context: Context): ReturnType<Storage['task']> {
     return this.read().task(id, context);
   }
-  async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanTasks']> {
     return this.read().scanTasks(query, limit, cursor, context);
   }
   async submission(id: SubmissionId, context: Context) {
     return this.read().submission(id, context);
   }
-  async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanSubmissions']> {
     return this.read().scanSubmissions(query, limit, cursor, context);
   }
   async submissionByRequest(conversationId: ConversationId, requestId: string, context: Context) {
@@ -1014,7 +1015,7 @@ export class WorldStorage implements Storage {
   async document(id: DocumentId, at: DocumentPoint, context: Context) {
     return this.read().document(id, at, context);
   }
-  async scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanDocuments']> {
     return this.read().scanDocuments(query, limit, cursor, context);
   }
 
