@@ -87,3 +87,22 @@ it('lets a second session commit and close while the first is still checking its
   expect(await pending).toStrictEqual({ kind: 'stored', stored: 1 });
   await first.storage.close(ctx);
 });
+
+it('keeps the result check out of the session', async () => {
+  // Stand in for a Pi that takes batches: it stores them in the instance it was asked on.
+  vi.spyOn(peer, 'commit').mockImplementation(async function (this: MemoryStorage, batches) {
+    for (const writes of batches as unknown as StorageWrite[][]) this.prepareCommit(writes).apply();
+    return { stored: 1 };
+  });
+  const { storage } = await open();
+  const id = await storage.mintId<ConversationId>();
+  const receive = vi.fn();
+  expect(await storage.commit([[{ type: 'conversation', value: { id } }]], receive, ctx)).toStrictEqual({ stored: 1 });
+  // The session's first commit is still sequence 1, and its next ID follows the one it minted.
+  expect(receive.mock.calls).toEqual([[0, 1]]);
+  expect(await storage.mintId()).toBe(Number(id) + 1);
+  await storage.close(ctx);
+  const reopened = await WorldStorage.open(world, storage.sessionId);
+  expect((await reopened.scanConversations({}, 10, undefined, ctx)).items.map((c) => c.id)).toEqual([id]);
+  await reopened.close(ctx);
+});
