@@ -453,8 +453,33 @@ async function hasLiveTasks(memory: Storage, context: Context): Promise<boolean>
 
 type Batch = readonly StorageWrite[];
 type Receive = (index: number, seq: Seq) => void;
-/** pi-durable 1.6.1's `CommitResult`. Versions 1.5.0 through 1.6.0 read `stored` and `refused` and ignore the tag. */
-type BatchResult = { kind: 'stored'; stored: number } | { kind: 'refused'; stored: number; refused: unknown };
+type Tagged = { kind: 'stored'; stored: number } | { kind: 'refused'; stored: number; refused: unknown };
+type Bare = { stored: number; refused?: unknown };
+type PeerResult = Awaited<ReturnType<Storage['commit']>>;
+// Before 1.5 Pi only declares the single-batch call. Use the tagged result for the extra overload.
+type BatchResult = PeerResult extends Seq ? Tagged : PeerResult;
+
+/**
+ * Pi 1.5.0 through 1.6.0 expect exactly { stored } on success. From 1.6.1
+ * the same call returns a kind tag, which Pi needs to recognise a refusal.
+ * Ask the installed MemoryStorage, using a separate instance so the check
+ * consumes no IDs or sequences in the session. Default to tags on any doubt.
+ */
+async function usesBareResults(context: Context): Promise<boolean> {
+  try {
+    const scratch = new MemoryStorage();
+    const id = await scratch.mintId<ConversationId>();
+    // The workspace pins Pi before it declared this overload.
+    const storage = scratch as unknown as {
+      commit(batches: readonly Batch[], receive: Receive, context: Context): Promise<unknown>;
+    };
+    const result = await storage.commit([[{ type: 'conversation', value: { id } }]], () => {}, context);
+    return typeof result === 'object' && result !== null && 'stored' in result && result.stored === 1
+      && !('kind' in result) && !('refused' in result) && Object.hasOwn(result, 'stored') && Reflect.ownKeys(result).length === 1;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * A Pi `Storage` whose source of truth is a Workflow run's event log: the
@@ -500,6 +525,7 @@ export class WorldStorage implements Storage {
   private readonly traceName: string;
   private readonly traceAudience: WorldStorageOptions['traceAudience'];
   private queue: Promise<unknown> = Promise.resolve();
+  private bareResults?: boolean;
   private closing?: Promise<void>;
   private fenced?: StorageFenced;
   private dead = false;
@@ -799,11 +825,11 @@ export class WorldStorage implements Storage {
 
   commit(writes: Batch, context: Context): Promise<Seq>;
   commit(batches: readonly Batch[], receive: Receive, context: Context): Promise<BatchResult>;
-  commit(...args: [Batch, Context] | [readonly Batch[], Receive, Context]): Promise<Seq | BatchResult> {
+  commit(...args: [Batch, Context] | [readonly Batch[], Receive, Context]): Promise<Seq | Tagged | Bare> {
     // A dead process's work never lands, and nothing it waits on settles.
     if (this.dead) return new Promise<never>(() => {});
     if (this.closing) return Promise.reject(new Error('pi-world: storage is closed'));
-    const run = this.queue.then(async (): Promise<Seq | BatchResult> => {
+    const run = this.queue.then(async (): Promise<Seq | Tagged | Bare> => {
       // Abandoned while this one waited its turn: it never lands either.
       if (this.dead) return new Promise<never>(() => {});
       if (this.fenced) throw this.fenced;
@@ -813,6 +839,8 @@ export class WorldStorage implements Storage {
       if (args.length === 2) return this.append(this.memory.prepareCommit(args[0]), args[1]);
 
       const [batches, receive, context] = args;
+      // The writer queue serialises this check without making other sessions wait.
+      const bare = this.bareResults ??= await usesBareResults(context);
       const seqs: Seq[] = [];
       try {
         for (const writes of batches) {
@@ -829,11 +857,13 @@ export class WorldStorage implements Storage {
               this.own = undefined;
             }
             this.endBusy();
-            return { kind: 'refused', stored: seqs.length, refused };
+            const stored = seqs.length;
+            return bare ? { stored, refused } : { kind: 'refused', stored, refused };
           }
           seqs.push(await this.append(prepared, context));
         }
-        return { kind: 'stored', stored: seqs.length };
+        const stored = seqs.length;
+        return bare ? { stored } : { kind: 'stored', stored };
       } finally {
         // Even if a later write lost its reply, earlier receipts stand.
         if (!this.dead) for (const [index, seq] of seqs.entries()) receive(index, seq);
