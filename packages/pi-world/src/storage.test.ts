@@ -2,12 +2,13 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
+import type { ConversationId, Seq, StorageWrite } from '@earendil-works/pi-durable';
 import { registerStorageConformance } from '@earendil-works/pi-durable/testing';
 import { createWorld, type LocalWorld } from '@workflow/world-local';
 import { Yield } from 'harness-world';
 import { ulid } from 'ulid';
 import type { AcquireMachine, AcquireMachineRequest } from 'harness-world-process';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { worldStorage } from './index.ts';
 import { NotRunError, sandboxSessionOf } from './sandbox.ts';
 import { WorldStorage } from './storage.ts';
@@ -63,6 +64,81 @@ async function dump(storage: Awaited<ReturnType<typeof worldStorage>>) {
     submissions: (await storage.scanSubmissions({}, 10_000, undefined, c)).items,
   };
 }
+
+describe('batched commits', () => {
+  const ctx = BACKGROUND_CONTEXT;
+
+  async function fixture() {
+    const world = createWorld({ dataDir: await mkdtemp(join(tmpdir(), 'pi-batches-')), recoverActiveRuns: false });
+    worlds.push(world);
+    const id = await worldStorage.create(world);
+    const storage = await worldStorage(world, id);
+    const batch = async (): Promise<StorageWrite[]> => [{ type: 'conversation', value: { id: await storage.mintId<ConversationId>() } }];
+    const receipts: [number, Seq][] = [];
+    const receive = (index: number, seq: Seq) => receipts.push([index, seq]);
+    return { world, id, storage, batch, receipts, receive };
+  }
+
+  it('stores each batch at its own sequence and stops at the first refused batch', async () => {
+    const { world, id, storage, batch, receipts, receive } = await fixture();
+    const first = await batch();
+    const second = await batch();
+    const third = await batch();
+    const result = await storage.commit([first, second, first, third], receive, ctx);
+    expect(result).toMatchObject({ kind: 'refused', stored: 2, refused: expect.any(Error) });
+    expect(receipts).toEqual([[0, 1], [1, 2]]);
+    await storage.close(ctx);
+
+    const reopened = await worldStorage(world, id);
+    expect((await reopened.scanConversations({}, 10, undefined, ctx)).items).toHaveLength(2);
+    expect(await reopened.commit([third], receive, ctx)).toEqual({ kind: 'stored', stored: 1 });
+    expect(receipts.at(-1)).toEqual([0, 3]);
+    await reopened.close(ctx);
+  });
+
+  it('stops between batches when the process dies after its first write, before any receipt', async () => {
+    const { world, id, storage, batch, receipts, receive } = await fixture();
+    const create = world.events.create.bind(world.events);
+    let landed!: () => void;
+    const firstWrite = new Promise<void>((resolve) => (landed = resolve));
+    const writes = vi.spyOn(world.events, 'create').mockImplementation(async (...args) => {
+      const result = await create(...args);
+      storage.abandon();
+      landed();
+      return result;
+    });
+    let settled = false;
+    const commit = storage.commit([await batch(), await batch()], receive, ctx);
+    void commit.finally(() => (settled = true));
+    await firstWrite;
+
+    const reopened = await worldStorage(world, id);
+    expect((await reopened.scanConversations({}, 10, undefined, ctx)).items).toHaveLength(1);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(receipts).toEqual([]);
+    expect(settled).toBe(false);
+    await reopened.close(ctx);
+  });
+
+  it('reports only confirmed batches after a lost reply and replays the write that landed', async () => {
+    const { world, id, storage, batch, receipts, receive } = await fixture();
+    const create = world.events.create.bind(world.events);
+    const lost = new Error('lost reply');
+    let writes = 0;
+    vi.spyOn(world.events, 'create').mockImplementation(async (...args) => {
+      const result = await create(...args);
+      if (++writes === 2) throw lost;
+      return result;
+    });
+    await expect(storage.commit([await batch(), await batch(), await batch()], receive, ctx)).rejects.toBe(lost);
+    storage.abandon();
+    expect(receipts).toEqual([[0, 1]]);
+
+    const reopened = await worldStorage(world, id);
+    expect((await reopened.scanConversations({}, 10, undefined, ctx)).items).toHaveLength(2);
+    await reopened.close(ctx);
+  });
+});
 
 describe("the session's recorded config", () => {
   it('is recorded on run_created with the trace audience, and every storage of the session reads it back, frozen', async () => {

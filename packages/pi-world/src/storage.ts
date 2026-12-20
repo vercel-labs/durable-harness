@@ -1,4 +1,3 @@
-import type { Context } from '@earendil-works/chord';
 import { createContextKey } from '@earendil-works/chord/context';
 import {
   type ConversationId,
@@ -34,6 +33,8 @@ import { PiTracing } from './agent-runs.ts';
 import { SessionFiles } from './files.ts';
 import { type SandboxRecordValue, SessionSandbox } from './sandbox-record.ts';
 import type { DriveFence } from 'harness-world';
+
+type Context = Parameters<Storage['close']>[0];
 
 const ulid = monotonicFactory();
 
@@ -451,11 +452,41 @@ async function hasLiveTasks(memory: Storage, context: Context): Promise<boolean>
   return false;
 }
 
+type Batch = readonly StorageWrite[];
+type Receive = (index: number, seq: Seq) => void;
+type Tagged = { kind: 'stored'; stored: number } | { kind: 'refused'; stored: number; refused: unknown };
+type Bare = { stored: number; refused?: unknown };
+type PeerResult = Awaited<ReturnType<Storage['commit']>>;
+// Before 1.5 Pi only declares the single-batch call. Use the tagged result for the extra overload.
+type BatchResult = PeerResult extends Seq ? Tagged : PeerResult;
+
+/**
+ * Pi 1.5.0 through 1.6.0 expect exactly { stored } on success. From 1.6.1
+ * the same call returns a kind tag, which Pi needs to recognise a refusal.
+ * Ask the installed MemoryStorage, using a separate instance so the check
+ * consumes no IDs or sequences in the session. Default to tags on any doubt.
+ */
+async function usesBareResults(context: Context): Promise<boolean> {
+  try {
+    const scratch = new MemoryStorage();
+    const id = await scratch.mintId<ConversationId>();
+    // The workspace pins Pi before it declared this overload.
+    const storage = scratch as unknown as {
+      commit(batches: readonly Batch[], receive: Receive, context: Context): Promise<unknown>;
+    };
+    const result = await storage.commit([[{ type: 'conversation', value: { id } }]], () => {}, context);
+    return typeof result === 'object' && result !== null && 'stored' in result && result.stored === 1
+      && !('kind' in result) && !('refused' in result) && Object.hasOwn(result, 'stored') && Reflect.ownKeys(result).length === 1;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A Pi `Storage` whose source of truth is a Workflow run's event log: the
  * session is the run.
  *
- * Every `commit()` is one `hook_received` event on the run's journal hook
+ * Each batch is one `hook_received` event on the run's journal hook
  * carrying the commit's writes and Pi sequence. Reads are served by Pi's own
  * `MemoryStorage`, rebuilt on open by replaying the journal, so sequences and
  * IDs come out identical in every process. `mintId()` is `MemoryStorage`'s:
@@ -495,6 +526,7 @@ export class WorldStorage implements Storage {
   private readonly traceName: string;
   private readonly traceAudience: WorldStorageOptions['traceAudience'];
   private queue: Promise<unknown> = Promise.resolve();
+  private bareResults?: boolean;
   private closing?: Promise<void>;
   private fenced?: StorageFenced;
   private dead = false;
@@ -792,72 +824,109 @@ export class WorldStorage implements Storage {
     b.keepAlive?.(busy.done);
   }
 
-  commit(writes: readonly StorageWrite[], context: Context): Promise<Seq> {
+  commit(writes: Batch, context: Context): Promise<Seq>;
+  commit(batches: readonly Batch[], receive: Receive, context: Context): Promise<BatchResult>;
+  commit(...args: [Batch, Context] | [readonly Batch[], Receive, Context]): Promise<Seq | Tagged | Bare> {
     // A dead process's work never lands, and nothing it waits on settles.
-    if (this.dead) return new Promise<Seq>(() => {});
+    if (this.dead) return new Promise<never>(() => {});
     if (this.closing) return Promise.reject(new Error('pi-world: storage is closed'));
-    const run = this.queue.then(async () => {
+    const run = this.queue.then(async (): Promise<Seq | Tagged | Bare> => {
       // Abandoned while this one waited its turn: it never lands either.
-      if (this.dead) return new Promise<Seq>(() => {});
+      if (this.dead) return new Promise<never>(() => {});
       if (this.fenced) throw this.fenced;
       // Validate before anything is written: a commit Pi's own storage would
       // refuse never reaches the log.
-      const prepared = this.memory.prepareCommit(writes);
-      const unfinished = liveAfter(this.live, prepared.writes);
-      if (unfinished && this.backstop) await this.renew();
-      const anchor = this.anchor;
-      const entry: JournalEntry = { v: 1, after: this.lastValid, seq: prepared.seq, writes: [...prepared.writes], by: this.writer, ...(anchor ? { anchor } : {}) };
-      const expected = this.eventCount + 1;
-      // A commit is the owner's progress: in-band, at the World's count, when the World fences.
-      const fenceAt = this.fenceCount;
-      let result: Awaited<ReturnType<World['events']['create']>>;
+      // Before pi-durable 1.5 a call stored one batch and returned its sequence.
+      if (args.length === 2) return this.append(this.memory.prepareCommit(args[0]), args[1]);
+
+      const [batches, receive, context] = args;
+      // The writer queue serialises this check without making other sessions wait.
+      const bare = this.bareResults ??= await usesBareResults(context);
+      const seqs: Seq[] = [];
       try {
-        result = await this.world.events.create(
-          this.sessionId,
-          {
-            eventType: 'hook_received',
-            correlationId: this.hookId,
-            eventData: { token: journalToken(this.sessionId), payload: encodeJournalEntry(entry) },
-          },
-          { eventCount: this.eventCount, ...(fenceAt !== undefined ? { inBand: true, expectedSeqInBand: fenceAt } : {}) } as never
-        );
-      } catch (err) {
-        if (fenceAt !== undefined && isInBandSuperseded(err)) {
-          // Another process committed in-band since this storage's view: nothing of this commit landed.
-          this.fenceCount = undefined;
-          throw this.fence();
+        for (const writes of batches) {
+          if (this.dead) return new Promise<never>(() => {});
+          let prepared;
+          try {
+            prepared = this.memory.prepareCommit(writes);
+          } catch (refused) {
+            // Pi fails the Session, but Storage can accept another commit.
+            // Release the backstop without aborting the sandbox link.
+            if (this.own) {
+              this.own.release();
+              this.releaseAnchor(this.own.anchor);
+              this.own = undefined;
+            }
+            this.endBusy();
+            const stored = seqs.length;
+            return bare ? { stored, refused } : { kind: 'refused', stored, refused };
+          }
+          seqs.push(await this.append(prepared, context));
         }
-        // The outcome is unknown (it may have been counted): commit unfenced from here, by the `after` chain alone.
-        if (fenceAt !== undefined && !isDefinitiveRefusal(err)) this.fenceCount = undefined;
-        throw err;
+        const stored = seqs.length;
+        return bare ? { stored } : { kind: 'stored', stored };
+      } finally {
+        // Even if a later write lost its reply, earlier receipts stand.
+        if (!this.dead) for (const [index, seq] of seqs.entries()) receive(index, seq);
       }
-      if (fenceAt !== undefined) {
-        const allocated = (result as { allocated?: unknown }).allocated;
-        this.fenceCount = fenceAt + (typeof allocated === 'number' ? allocated : result.event ? 1 : 0);
-        this.acceptedAt ??= fenceAt;
-      }
-      const slot = result.event ? eventIdToSlot(result.event.eventId) : null;
-      if (slot === null) throw new Error('pi-world: the World did not report the slot of a journal write');
-      if (slot !== expected && (await this.supersededBefore(expected, slot))) {
-        this.eventCount = Math.max(this.eventCount, slot);
-        throw this.fence();
-      }
-      this.eventCount = slot;
-      this.lastValid = slot;
-      this.committed = true;
-      const seq = prepared.apply();
-      trackLive(this.live, prepared.writes);
-      this.files.fold(prepared.writes);
-      this.sandbox.fold(prepared.writes);
-      this.settled(unfinished);
-      try { await this.traceWrites(prepared.writes, context); } catch { /* Telemetry never rejects a durable commit. */ }
-      return seq;
     });
-    // A refused commit (fenced, or an outcome this storage cannot know): Pi
+    // A rejected commit (fenced, or an outcome this storage cannot know): Pi
     // has poisoned the session, so this writer holds nothing any more.
     run.catch(() => this.letGo());
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  private async append(prepared: ReturnType<MemoryStorage['prepareCommit']>, context: Context): Promise<Seq> {
+    const unfinished = liveAfter(this.live, prepared.writes);
+    if (unfinished && this.backstop) await this.renew();
+    const anchor = this.anchor;
+    const entry: JournalEntry = { v: 1, after: this.lastValid, seq: prepared.seq, writes: [...prepared.writes], by: this.writer, ...(anchor ? { anchor } : {}) };
+    const expected = this.eventCount + 1;
+    // A commit is the owner's progress: in-band, at the World's count, when the World fences.
+    const fenceAt = this.fenceCount;
+    let result: Awaited<ReturnType<World['events']['create']>>;
+    try {
+      result = await this.world.events.create(
+        this.sessionId,
+        {
+          eventType: 'hook_received',
+          correlationId: this.hookId,
+          eventData: { token: journalToken(this.sessionId), payload: encodeJournalEntry(entry) },
+        },
+        { eventCount: this.eventCount, ...(fenceAt !== undefined ? { inBand: true, expectedSeqInBand: fenceAt } : {}) } as never
+      );
+    } catch (err) {
+      if (fenceAt !== undefined && isInBandSuperseded(err)) {
+        // Another process committed in-band since this storage's view: nothing of this commit landed.
+        this.fenceCount = undefined;
+        throw this.fence();
+      }
+      // The outcome is unknown (it may have been counted): commit unfenced from here, by the `after` chain alone.
+      if (fenceAt !== undefined && !isDefinitiveRefusal(err)) this.fenceCount = undefined;
+      throw err;
+    }
+    if (fenceAt !== undefined) {
+      const allocated = (result as { allocated?: unknown }).allocated;
+      this.fenceCount = fenceAt + (typeof allocated === 'number' ? allocated : result.event ? 1 : 0);
+      this.acceptedAt ??= fenceAt;
+    }
+    const slot = result.event ? eventIdToSlot(result.event.eventId) : null;
+    if (slot === null) throw new Error('pi-world: the World did not report the slot of a journal write');
+    if (slot !== expected && (await this.supersededBefore(expected, slot))) {
+      this.eventCount = Math.max(this.eventCount, slot);
+      throw this.fence();
+    }
+    this.eventCount = slot;
+    this.lastValid = slot;
+    this.committed = true;
+    const seq = prepared.apply();
+    trackLive(this.live, prepared.writes);
+    this.files.fold(prepared.writes);
+    this.sandbox.fold(prepared.writes);
+    this.settled(unfinished);
+    try { await this.traceWrites(prepared.writes, context); } catch { /* Telemetry never rejects a durable commit. */ }
+    return seq;
   }
 
   private async traceWrites(writes: readonly StorageWrite[], context: Context): Promise<void> {
@@ -908,7 +977,7 @@ export class WorldStorage implements Storage {
   async conversation(id: ConversationId, context: Context) {
     return this.read().conversation(id, context);
   }
-  async scanConversations(query: ConversationQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanConversations(query: ConversationQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanConversations']> {
     return this.read().scanConversations(query, limit, cursor, context);
   }
   entry(id: EntryId, context: Context): ReturnType<Storage['entry']>;
@@ -920,19 +989,19 @@ export class WorldStorage implements Storage {
   async findLatestHeadMarker(conversationId: ConversationId, atOrBeforeEntryId: EntryId | undefined, context: Context) {
     return this.read().findLatestHeadMarker(conversationId, atOrBeforeEntryId, context);
   }
-  async scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanEntries']> {
     return this.read().scanEntries(query, limit, cursor, context);
   }
-  async task(id: TaskId, context: Context) {
+  async task(id: TaskId, context: Context): ReturnType<Storage['task']> {
     return this.read().task(id, context);
   }
-  async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanTasks']> {
     return this.read().scanTasks(query, limit, cursor, context);
   }
   async submission(id: SubmissionId, context: Context) {
     return this.read().submission(id, context);
   }
-  async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanSubmissions']> {
     return this.read().scanSubmissions(query, limit, cursor, context);
   }
   async submissionByRequest(conversationId: ConversationId, requestId: string, context: Context) {
@@ -946,7 +1015,7 @@ export class WorldStorage implements Storage {
   async document(id: DocumentId, at: DocumentPoint, context: Context) {
     return this.read().document(id, at, context);
   }
-  async scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+  async scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): ReturnType<Storage['scanDocuments']> {
     return this.read().scanDocuments(query, limit, cursor, context);
   }
 

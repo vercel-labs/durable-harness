@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { Type } from '@earendil-works/pi-ai';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
-import { createRegistry, defineExtension, defineTask, defineTool, Harness, type ToolRegistration } from '@earendil-works/pi-durable';
+import { type ConversationId, createRegistry, defineExtension, defineTask, defineTool, Harness, type StorageWrite, type TaskId, type ToolRegistration } from '@earendil-works/pi-durable';
 import type { World } from '@workflow/world';
 import { createWorld, type LocalWorld } from '@workflow/world-local';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -213,6 +213,34 @@ describe('a storage that is its own backstop', () => {
     });
     expect(outcome).toEqual({ kind: 'resumed', unfinished: false });
     expect(quick.started()).toBe(1); // The safe tool reran in the wake.
+  });
+
+  it('releases the backstop on a batch refusal without ending the sandbox link', async () => {
+    const { world } = await recordingWorld();
+    const { b, kept } = backstop(deliveryAnchors(), 20_000);
+    const storage = await WorldStorage.open(world, await WorldStorage.create(world), { backstop: b });
+    const conversationId = await storage.mintId<ConversationId>();
+    const id = await storage.mintId<TaskId<null>>();
+    const conversation: StorageWrite = { type: 'conversation', value: { id: conversationId } };
+    const task: StorageWrite = {
+      type: 'task',
+      value: { id, conversationId, kind: 'work', version: 1, input: null, state: { status: 'pending', checkpoint: null }, background: false, abortRequested: false },
+    };
+    await storage.commit([conversation, task], ctx);
+    const anchor = storage.anchor!;
+    expect(isActiveAnchor(world, anchorKey(anchor))).toBe(true);
+    expect(kept[0]?.settled).toBe(false);
+    const result = await storage.commit([[conversation]], () => {}, ctx);
+    expect(result.kind).toBe('refused');
+    expect(isActiveAnchor(world, anchorKey(anchor))).toBe(false);
+    expect(kept[0]?.settled).toBe(true);
+    expect(storage.signal.aborted).toBe(false);
+    expect(storage.writerFence?.fenced).toBe(true);
+
+    await storage.commit([[task]], () => {}, ctx);
+    expect(isActiveAnchor(world, anchorKey(storage.anchor!))).toBe(true);
+    expect(kept[1]?.settled).toBe(false);
+    await storage.close(ctx);
   });
 
   it('a refused commit lets go of the anchor and of the request at once', async () => {
