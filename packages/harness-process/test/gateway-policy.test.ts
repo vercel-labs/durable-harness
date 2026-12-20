@@ -523,6 +523,33 @@ describe('gatewayHandler: headers', () => {
     expect(logs.some((l) => l.message.includes('anthropic-beta'))).toBe(true);
   });
 
+  it('forwards the session-id header so the Gateway keeps session affinity', async () => {
+    const gw = await gateway();
+    const { h } = handler(gw.url);
+    await drain(
+      (
+        await h(
+          req('/v1/messages', messages(), {
+            'anthropic-version': '2023-06-01',
+            'x-claude-code-session-id': 'sess-abc123',
+            cookie: '***',
+            authorization: 'Bearer vm-placeholder',
+            'ai-language-model-id': 'other',
+            'x-forwarded-host': 'attacker.example',
+          }),
+          signal()
+        )
+      ).body
+    );
+    const headers = gw.seen[0]!.headers;
+    expect(headers['x-claude-code-session-id']).toBe('sess-abc123');
+    // The rest of the sensitive frame is still filtered.
+    expect(headers.cookie).toBeUndefined();
+    expect(headers.authorization).toBe(`Bearer ${CREDENTIAL}`);
+    expect(headers['ai-language-model-id']).toBeUndefined();
+    expect(headers['x-forwarded-host']).toBeUndefined();
+  });
+
   it('logs a dropped anthropic-beta value once, not on every call', async () => {
     const gw = await gateway();
     const { h, logs } = handler(gw.url);

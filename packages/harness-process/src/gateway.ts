@@ -353,7 +353,14 @@ export const MODEL_BODY_MAX_BYTES = 4 << 20;
 /** Response headers passed back to the VM. */
 const RESPONSE_HEADERS = new Set(['content-type', 'cache-control', 'retry-after', 'x-should-retry', 'request-id', 'x-request-id']);
 
-const ANTHROPIC_HEADERS = ['anthropic-version', 'anthropic-beta'] as const;
+/**
+ * The headers Claude Code sends on `/v1/messages` that the Gateway needs.
+ * `x-claude-code-session-id` carries the session affinity: without it the
+ * AI Gateway falls back to fingerprinting, which pins the provider but not
+ * the credential, so consecutive turns of one session can land on different
+ * upstreams and each switch rewrites the whole cached prompt (#65).
+ */
+const ANTHROPIC_HEADERS = ['anthropic-version', 'anthropic-beta', 'x-claude-code-session-id'] as const;
 /**
  * The `anthropic-beta` values Claude Code may send on: what 2.1.296 sends
  * (P0.7, logged through the tunnel and checked against the Gateway:
