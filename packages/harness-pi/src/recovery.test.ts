@@ -315,4 +315,127 @@ describe('Pi cursor reconnect after a crash', () => {
     }
     expect(sideEffects).toBe(1);
   });
+
+  it('replays cleanly after a failed model step followed by subsequent turns', async () => {
+    const { world, sessions } = await setup();
+    let sideEffects = 0;
+    const tool = {
+      name: 'act', label: 'Act', description: 'Perform an action.', parameters: Type.Object({}), replay: 'never' as const,
+      async execute() {
+        sideEffects++;
+        return { content: [{ type: 'text' as const, text: 'done' }], details: undefined };
+      },
+    };
+    const first = model([
+      fauxAssistantMessage([fauxText('Calling tool. '), fauxToolCall('act', {}, { id: 'failed_replay_call' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage(fauxText(''), { stopReason: 'error', errorMessage: 'Connection error.' }),
+      fauxAssistantMessage(fauxText('Second turn answer.')),
+      fauxAssistantMessage(fauxText('Third turn answer.')),
+    ]);
+    const a = sessions({ ...first, tools: [tool], modelAttempts: 1 });
+    world.registerHandler!(QUEUE_PREFIX, a.handler);
+
+    // Drive 1: tool runs, then model:1 fails terminally.
+    const { sessionId } = await a.start({ prompt: 'act, then fail' });
+    await world.broker.deliver()!.done;
+    expect((await a.inspect(sessionId)).effects.get('model:1')).toMatchObject({ status: 'failed', error: { message: 'Connection error.' } });
+
+    // Drive 2: send a new prompt; model:2 succeeds.
+    await a.send(sessionId, 'second turn');
+    await world.broker.deliver()!.done;
+    const afterSecond = await a.inspect(sessionId);
+    expect(afterSecond.effects.get('model:2')?.status).toBe('completed');
+    const model1Input = afterSecond.effects.get('model:1')?.input as { appended: { role: string }[]; contextLength: number };
+    const model2Input = afterSecond.effects.get('model:2')?.input as { appended: { role: string }[]; contextLength: number };
+    expect(model1Input.appended.map((m) => m.role)).toEqual(['toolResult']);
+    // model:2 must not duplicate model:1's toolResult in its appended slice.
+    expect(model2Input.appended.map((m) => m.role)).toEqual(['assistant', 'user']);
+
+    // Drive 3: send one more prompt; replay of model:2 must match contextLength without restarting.
+    const response = await chatRoute(a, { authorize: 'public' }).POST(new Request('http://local/api/chat', { method: 'POST', body: JSON.stringify({ sessionId, text: 'third turn' }) }));
+    await world.broker.deliver()!.done;
+    const sse = await response.text();
+    expect(display('', events(sse))).toBe('Third turn answer.');
+    expect(events(sse).some((event) => event.type === 'restart')).toBe(false);
+    expect(sse).toContain('event: end');
+    expect((await a.inspect(sessionId)).effects.get('model:3')?.status).toBe('completed');
+    expect(sideEffects).toBe(1);
+  });
+
+  it('replays cleanly after consecutive failed model steps starting from model:0', async () => {
+    const { world, sessions } = await setup();
+    const first = model([
+      fauxAssistantMessage(fauxText(''), { stopReason: 'error', errorMessage: 'first outage' }),
+      fauxAssistantMessage(fauxText(''), { stopReason: 'error', errorMessage: 'second outage' }),
+      fauxAssistantMessage(fauxText('Back online.')),
+      fauxAssistantMessage(fauxText('Follow-up ok.')),
+    ]);
+    const a = sessions({ ...first, modelAttempts: 1 });
+    world.registerHandler!(QUEUE_PREFIX, a.handler);
+
+    const { sessionId } = await a.start({ prompt: 'first try' });
+    await world.broker.deliver()!.done;
+    expect((await a.inspect(sessionId)).effects.get('model:0')?.status).toBe('failed');
+
+    await a.send(sessionId, 'second try');
+    await world.broker.deliver()!.done;
+    expect((await a.inspect(sessionId)).effects.get('model:1')?.status).toBe('failed');
+
+    await a.send(sessionId, 'third try');
+    await world.broker.deliver()!.done;
+    expect((await a.inspect(sessionId)).effects.get('model:2')?.status).toBe('completed');
+
+    const response = await chatRoute(a, { authorize: 'public' }).POST(new Request('http://local/api/chat', { method: 'POST', body: JSON.stringify({ sessionId, text: 'fourth try' }) }));
+    await world.broker.deliver()!.done;
+    const sse = await response.text();
+    expect(display('', events(sse))).toBe('Follow-up ok.');
+    expect(sse).toContain('event: end');
+    expect((await a.inspect(sessionId)).effects.get('model:3')?.status).toBe('completed');
+  });
+
+  it('does not duplicate appended messages when a second prompt runs in the same drive after a failed model step', async () => {
+    const { world, sessions } = await setup();
+    let releaseFail!: () => void;
+    const failedWaiting = new Promise<void>((resolve) => { releaseFail = resolve; });
+    const inner = model([
+      fauxAssistantMessage(fauxText('Recovered in same drive.')),
+      fauxAssistantMessage(fauxText('Next drive ok.')),
+    ]);
+    let calls = 0;
+    const a = sessions({
+      ...inner,
+      modelAttempts: 1,
+      streamFn: (m, ctx, opts) => {
+        if (++calls === 1) {
+          const stream = createAssistantMessageEventStream();
+          void failedWaiting.then(() => {
+            stream.push({ type: 'error', reason: 'error', error: fauxAssistantMessage(fauxText(''), { stopReason: 'error', errorMessage: 'transient outage' }) });
+          });
+          return stream;
+        }
+        return inner.streamFn(m, ctx, opts);
+      },
+    });
+    world.registerHandler!(QUEUE_PREFIX, a.handler);
+
+    const { sessionId } = await a.start({ prompt: 'first' });
+    const delivery = world.broker.deliver()!;
+    await until(async () => (await a.inspect(sessionId)).effects.get('model:0')?.status === 'running' ? true : undefined);
+    // Queue a second prompt before model:0 finishes failing so the same drive picks it up in its inbox loop.
+    await a.send(sessionId, 'second');
+    releaseFail();
+    await delivery.done;
+
+    const afterFirstDrive = await a.inspect(sessionId);
+    expect(afterFirstDrive.effects.get('model:0')?.status).toBe('failed');
+    expect(afterFirstDrive.effects.get('model:1')?.status).toBe('completed');
+
+    // A subsequent drive replays model:1 and must succeed without contextLength divergence.
+    const response = await chatRoute(a, { authorize: 'public' }).POST(new Request('http://local/api/chat', { method: 'POST', body: JSON.stringify({ sessionId, text: 'third' }) }));
+    await world.broker.deliver()!.done;
+    const sse = await response.text();
+    expect(display('', events(sse))).toBe('Next drive ok.');
+    expect(sse).toContain('event: end');
+    expect((await a.inspect(sessionId)).effects.get('model:2')?.status).toBe('completed');
+  });
 });

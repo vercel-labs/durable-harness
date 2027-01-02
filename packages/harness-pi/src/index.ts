@@ -357,22 +357,29 @@ class PiDrive {
       );
     };
 
+    const checkReplayContext = () => {
+      if (!replaying) return;
+      const recorded = (
+        this.ctx.state().effects.get(key)?.input as ModelInput | undefined
+      )?.contextLength;
+      if (recorded !== undefined && recorded !== messages.length) {
+        this.halt(new Restart(`${key} replayed with a different context`));
+      }
+    };
+
     run().then(
       (output) => {
         const message = messageOf(output);
-        if (replaying) {
-          const recorded = (
-            this.ctx.state().effects.get(key)?.input as ModelInput | undefined
-          )?.contextLength;
-          if (recorded !== undefined && recorded !== messages.length) {
-            this.halt(new Restart(`${key} replayed with a different context`));
-          }
-        }
+        checkReplayContext();
         this.recorded = messages.length + 1;
         out.push({ type: 'done', reason: doneReason(message), message });
       },
       (err) => {
         if (err instanceof Yield || err instanceof Restart) this.halt(err);
+        else if (err instanceof EffectFailure) {
+          checkReplayContext();
+          this.recorded = messages.length;
+        }
         const message = errorMessage(model, err);
         out.push({ type: 'error', reason: 'error', error: message });
       }
